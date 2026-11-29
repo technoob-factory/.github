@@ -309,6 +309,19 @@ def parse_scalar(val: str) -> object:
     return val
 
 
+def normalize_auto_mode(raw: object) -> str:
+    val = str(raw or "").strip().lower()
+    if val in ("full", "auto", "plan-build-fix"):
+        return "full"
+    if val in ("plan-only", "plan"):
+        return "plan-only"
+    if val in ("build-only", "build"):
+        return "build-only"
+    if val in ("manual", "off", "none"):
+        return "manual"
+    return "full"
+
+
 def load_workflow_md(repo_dir: Path, filename: str = "factory.md") -> tuple[dict[str, object], str]:
     defaults: dict[str, object] = {
         "oracle": "atlas",
@@ -316,6 +329,7 @@ def load_workflow_md(repo_dir: Path, filename: str = "factory.md") -> tuple[dict
         "test_dir": "tests",
         "red_cmd": "make test",
         "capture_in_build": True,
+        "auto_mode": "full",
         "draft": False,
         "max_proof_repairs": 2,
         "hide_older_comments": True,
@@ -739,6 +753,104 @@ def run_with_waterfall(
     return None, "ALL_ROUTES_EXHAUSTED"
 
 
+def extract_existing_plan(issue: dict[str, object]) -> str:
+    """Return the latest sanitized Implementation Plan comment from an Issue, if any."""
+    comments = issue.get("comments") or []
+    if not isinstance(comments, list):
+        return ""
+    matched = [str(c.get("body") or "") for c in comments if isinstance(c, dict) and "<!-- factory-plan-comment -->" in str(c.get("body") or "")]
+    if not matched:
+        return ""
+    lines = matched[-1].splitlines()
+    while lines and (
+        not lines[0].strip()
+        or lines[0].strip() == "<!-- factory-plan-comment -->"
+        or lines[0].strip().startswith("## 🧠 Implementation Plan")
+        or lines[0].strip().startswith("_Planner:")
+    ):
+        lines.pop(0)
+    return sanitize_text("\n".join(lines)).strip()
+
+
+def resolve_issue_mode(
+    *,
+    event_name: str,
+    event_action: str,
+    added_label: str,
+    issue_labels: set[str],
+    repo_auto_mode: str,
+    dispatch_mode: str,
+    slash_cmd: str,
+    has_existing_plan: bool,
+    has_open_pr: bool,
+) -> tuple[str, bool, str]:
+    """Resolve (action_mode, auto_plan, noop_reason) for Issue triggers and overrides."""
+    repo_mode = normalize_auto_mode(repo_auto_mode)
+
+    if event_name == "issue_comment":
+        if slash_cmd == "/plan":
+            return "plan", False, ""
+        if slash_cmd == "/build":
+            return "build", False, ""
+        if slash_cmd == "/auto":
+            return "build", (not has_existing_plan and not has_open_pr), ""
+
+    if event_name == "workflow_dispatch":
+        dm = dispatch_mode.strip().lower()
+        if dm and dm != "default":
+            norm = normalize_auto_mode(dm)
+            eff = "full" if norm == "manual" else norm
+        elif has_open_pr:
+            eff = "build-only"
+        else:
+            eff = "full" if repo_mode == "manual" else repo_mode
+        if eff == "plan-only":
+            return "plan", False, ""
+        if eff == "build-only":
+            return "build", False, ""
+        return "build", (not has_existing_plan and not has_open_pr), ""
+
+    if event_name == "schedule":
+        if "no-agent" in issue_labels:
+            return "noop", False, "closed or no-agent"
+        return "build", (repo_mode == "full" and not has_existing_plan and not has_open_pr), ""
+
+    if event_name == "issues":
+        if event_action == "labeled":
+            if added_label not in {"factory:auto", "factory:run", "factory:plan", "factory:build"}:
+                return "noop", False, f"ignored label {added_label!r}"
+            if added_label == "factory:plan":
+                if has_existing_plan:
+                    return "noop", False, "plan already posted on issue; comment /plan to regenerate"
+                return "plan", False, ""
+            if added_label == "factory:build":
+                return "build", False, ""
+            return "build", (not has_existing_plan and not has_open_pr), ""
+
+        if "no-agent" in issue_labels:
+            return "noop", False, "closed or no-agent"
+        if "factory:plan" in issue_labels:
+            eff = "plan-only"
+        elif "factory:build" in issue_labels:
+            eff = "build-only"
+        elif "factory:auto" in issue_labels or "factory:run" in issue_labels:
+            eff = "full"
+        else:
+            eff = repo_mode
+
+        if eff == "manual":
+            return "noop", False, "auto_mode is manual"
+        if eff == "plan-only":
+            if has_existing_plan:
+                return "noop", False, "plan already posted on issue; comment /plan to regenerate"
+            return "plan", False, ""
+        if eff == "build-only":
+            return "build", False, ""
+        return "build", (not has_existing_plan and not has_open_pr), ""
+
+    return "build", (repo_mode == "full" and not has_existing_plan and not has_open_pr), ""
+
+
 def extract_prior_meta_and_feedback(pr: dict[str, object]) -> tuple[dict[str, object] | None, str]:
     verdicts = [str(c.get("body") or "") for c in (pr.get("comments") or []) if "<!-- factory-proof-verdict -->" in str(c.get("body") or "")]
     m = re.search(r"<!-- factory-build-meta: (\{.*?\}) -->", str(pr.get("body") or ""))
@@ -818,13 +930,14 @@ def cmd_activate(args: argparse.Namespace) -> int:
         return 0
 
     mode = "build"
+    slash_cmd = ""
     issue_num = (args.issue_number or "").strip()
     pr_num = ""
     pr_head_ref = ""
     comment_id: int | None = None
     comment_text = ""
 
-    # 2. issue_comment slash commands (/plan, /build, /fix)
+    # 2. issue_comment slash commands (/plan, /build, /auto, /fix)
     if event_name == "issue_comment":
         comment = event.get("comment") or {}
         issue_ev = event.get("issue") or {}
@@ -838,19 +951,27 @@ def cmd_activate(args: argparse.Namespace) -> int:
         if not item_num:
             return emit_noop("missing issue/PR number in comment event")
         if re.match(r"^/plan(?:\s|$)", raw_body, re.I) and not is_pr:
+            slash_cmd = "/plan"
             mode = "plan"
             issue_num = str(item_num)
             comment_text = sanitize_text(raw_body[len("/plan"):].strip())
         elif re.match(r"^/build(?:\s|$)", raw_body, re.I) and not is_pr:
+            slash_cmd = "/build"
             mode = "build"
             issue_num = str(item_num)
             comment_text = sanitize_text(raw_body[len("/build"):].strip())
+        elif re.match(r"^/auto(?:\s|$)", raw_body, re.I) and not is_pr:
+            slash_cmd = "/auto"
+            mode = "build"
+            issue_num = str(item_num)
+            comment_text = sanitize_text(raw_body[len("/auto"):].strip())
         elif re.match(r"^/fix(?:\s|$)", raw_body, re.I) and is_pr:
+            slash_cmd = "/fix"
             mode = "fix"
             pr_num = str(item_num)
             comment_text = sanitize_text(raw_body[len("/fix"):].strip())
         else:
-            return emit_noop("comment is not an applicable /plan, /build, or /fix command")
+            return emit_noop("comment is not an applicable /plan, /build, /auto, or /fix command")
 
     if mode == "fix":
         pr = json.loads(gh("pr", "view", pr_num, "-R", gh_repo, "--json", "number,title,body,state,headRefName,headRefOid,baseRefName,isDraft,labels,comments,reviews"))
@@ -915,27 +1036,52 @@ def cmd_activate(args: argparse.Namespace) -> int:
         })
         return 0
 
-    # Resolve Issue for build / plan
+    # Resolve Issue for plan / build (switchable via repo auto_mode, labels, /plan, /build, /auto, dispatch mode)
     if not issue_num:
         queued = json.loads(gh("issue", "list", "-R", gh_repo, "--label", "factory:queued", "--state", "open", "--limit", "5", "--json", "number"))
         if not queued:
             return emit_noop("no queued issues", mode=mode)
         issue_num = str(sorted(queued, key=lambda x: int(x["number"]))[0]["number"])
 
-    issue = json.loads(gh("issue", "view", issue_num, "-R", gh_repo, "--json", "number,title,body,state,labels"))
-    labels = {str(lbl["name"]) for lbl in (issue.get("labels") or [])}
-    force_trigger = event_name in ("workflow_dispatch", "issue_comment") or (
-        event_name == "issues" and str((event.get("label") or {}).get("name", "")) == "factory:run"
-    )
-    if str(issue.get("state", "")).upper() != "OPEN" or ("no-agent" in labels and not force_trigger):
-        return emit_noop("closed or no-agent", mode=mode, issue_num=issue_num)
+    issue = json.loads(gh("issue", "view", issue_num, "-R", gh_repo, "--json", "number,title,body,state,labels,comments"))
+    if str(issue.get("state", "")).upper() != "OPEN":
+        return emit_noop("issue is not OPEN", mode=mode, issue_num=issue_num)
 
+    labels = {str(lbl["name"]) for lbl in (issue.get("labels") or [])}
+    existing_plan = extract_existing_plan(issue)
+    issue.pop("comments", None)
     issue["title"] = sanitize_text(str(issue.get("title") or ""))
     issue["body"] = sanitize_text(str(issue.get("body") or ""))
+
+    prs = (
+        json.loads(gh("pr", "list", "-R", gh_repo, "--head", f"factory/issue-{issue_num}", "--state", "open", "--json", "number,headRefOid,body,comments"))
+        if slash_cmd != "/plan"
+        else []
+    )
+    event_action = str(event.get("action") or "").strip()
+    added_label = str((event.get("label") or {}).get("name", "")).strip() if event_name == "issues" else ""
+    dispatch_mode = str(getattr(args, "mode", "") or "").strip()
+    repo_auto_mode = normalize_auto_mode(cfg.get("auto_mode", "full"))
+
+    mode, auto_plan, noop_reason = resolve_issue_mode(
+        event_name=event_name,
+        event_action=event_action,
+        added_label=added_label,
+        issue_labels=labels,
+        repo_auto_mode=repo_auto_mode,
+        dispatch_mode=dispatch_mode,
+        slash_cmd=slash_cmd,
+        has_existing_plan=bool(existing_plan),
+        has_open_pr=bool(prs),
+    )
+    if mode == "noop":
+        return emit_noop(noop_reason or "skipped by auto_mode policy", mode="noop", issue_num=issue_num)
 
     if mode == "plan":
         if comment_id:
             add_reaction(gh_repo, comment_id=comment_id, content="eyes")
+        else:
+            add_reaction(gh_repo, issue_number=int(issue_num), content="eyes")
         mission = {
             "noop": False,
             "mode": "plan",
@@ -959,7 +1105,6 @@ def cmd_activate(args: argparse.Namespace) -> int:
         return 0
 
     # mode == "build"
-    prs = json.loads(gh("pr", "list", "-R", gh_repo, "--head", f"factory/issue-{issue_num}", "--state", "open", "--json", "number,headRefOid,body,comments"))
     prior_meta, proof_feedback = None, ""
     if prs:
         pr = prs[0]
@@ -986,6 +1131,8 @@ def cmd_activate(args: argparse.Namespace) -> int:
         "comment_id": comment_id,
         "comment_text": comment_text,
         "issue": issue,
+        "auto_plan": auto_plan,
+        "existing_plan": existing_plan,
         "prior_meta": prior_meta,
         "proof_feedback": sanitize_text(proof_feedback),
         "max_proof_repairs": max_proof_repairs,
@@ -1015,18 +1162,20 @@ def _load_specs(repo_dir: Path, text: str) -> tuple[list[str], list[tuple[str, P
     return spec_ids, specs
 
 
-def _run_plan_agent(repo_dir: Path, out_dir: Path, aw_dir: Path, logs_dir: Path, mission: dict[str, object]) -> int:
-    issue = mission["issue"]
-    assert isinstance(issue, dict)
-    issue_num = int(issue["number"])
-    issue_title = str(issue["title"])
-    issue_body = str(issue.get("body") or "")
-    extra_note = str(mission.get("comment_text") or "").strip()
-
+def _execute_readonly_plan(
+    work_dir: Path,
+    repo_dir: Path,
+    logs_dir: Path,
+    issue_num: int,
+    issue_title: str,
+    issue_body: str,
+    extra_note: str,
+    specs: list[tuple[str, Path]],
+    exhausted: set[str],
+) -> tuple[dict[str, str] | None, str, str, dict[str, object]]:
     plan_cfg, plan_body = load_workflow_md(repo_dir, "plan.md")
     _, factory_body = load_factory_md(repo_dir)
     instructions = plan_body.strip() or DEFAULT_PLAN_INSTRUCTIONS
-    spec_ids, specs = _load_specs(repo_dir, f"{issue_title}\n{issue_body}\n{extra_note}")
 
     parts = [
         instructions,
@@ -1038,7 +1187,7 @@ def _run_plan_agent(repo_dir: Path, out_dir: Path, aw_dir: Path, logs_dir: Path,
         issue_body,
     ]
     if extra_note:
-        parts.extend(["", "## Extra Instruction from `/plan`", extra_note])
+        parts.extend(["", "## Extra Instruction", extra_note])
     for sid, sp in specs:
         parts.extend(["", f"## Spec {sid} ({sp.relative_to(repo_dir)})", sp.read_text(encoding="utf-8")])
     parts.extend([
@@ -1049,21 +1198,56 @@ def _run_plan_agent(repo_dir: Path, out_dir: Path, aw_dir: Path, logs_dir: Path,
         "Do NOT attempt to edit files or output shell secret dumps.",
     ])
     prompt = "\n".join(parts)
-    (aw_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
 
     routes = discover_routes("plan")
     if not routes:
-        write_outputs({"status": "quota_queued", "issue_number": issue_num})
-        return 0
-    exhausted: set[str] = set()
+        return None, "", prompt, plan_cfg
     route, answer = run_with_waterfall(
-        routes, exhausted, prompt, repo_dir, None, logs_dir, "plan", readonly=True, allow_repo_read=True
+        routes, exhausted, prompt, work_dir, None, logs_dir, "plan", readonly=True, allow_repo_read=True
     )
+    if route is None:
+        return None, "", prompt, plan_cfg
+    return route, redact_secrets(answer).strip(), prompt, plan_cfg
+
+
+def _post_plan_comment(
+    gh_repo: str,
+    issue_num: int,
+    plan_md: str,
+    model: str,
+    vendor: str,
+    mode_label: str,
+    hide_older: bool = True,
+) -> None:
+    if hide_older:
+        minimize_older_comments(gh_repo, issue_num, "<!-- factory-plan-comment -->")
+    comment_body = (
+        "<!-- factory-plan-comment -->\n"
+        "## 🧠 Implementation Plan\n\n"
+        f"_Planner: `{model}` (`{vendor}`) — {mode_label}_\n\n"
+        f"{redact_secrets(plan_md).strip()}\n"
+    )
+    gh("issue", "comment", str(issue_num), "-R", gh_repo, "--body-file", "-", input_text=comment_body)
+
+
+def _run_plan_agent(repo_dir: Path, out_dir: Path, aw_dir: Path, logs_dir: Path, mission: dict[str, object]) -> int:
+    issue = mission["issue"]
+    assert isinstance(issue, dict)
+    issue_num = int(issue["number"])
+    issue_title = str(issue["title"])
+    issue_body = str(issue.get("body") or "")
+    extra_note = str(mission.get("comment_text") or "").strip()
+
+    spec_ids, specs = _load_specs(repo_dir, f"{issue_title}\n{issue_body}\n{extra_note}")
+    exhausted: set[str] = set()
+    route, plan_md, prompt, plan_cfg = _execute_readonly_plan(
+        repo_dir, repo_dir, logs_dir, issue_num, issue_title, issue_body, extra_note, specs, exhausted
+    )
+    (aw_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
     if route is None:
         write_outputs({"status": "quota_queued", "issue_number": issue_num})
         return 0
 
-    plan_md = redact_secrets(answer).strip()
     agent_output = {
         "mode": "plan",
         "model": route["model"],
@@ -1158,20 +1342,48 @@ def cmd_agent(args: argparse.Namespace) -> int:
             return 0
         exhausted: set[str] = set()
 
+        prior_meta = mission.get("prior_meta") if isinstance(mission.get("prior_meta"), dict) else None
+        proof_feedback = str(mission.get("proof_feedback") or "")
+        proof_repairs = 0
+        active_route: dict[str, str] | None = None
+
+        (out_dir / "auto-plan.md").write_text("", encoding="utf-8")
+        approved_plan = str(mission.get("existing_plan") or "").strip()
+        auto_plan_model, auto_plan_vendor, plan_hide_older = "", "", True
+        if mode == "build" and bool(mission.get("auto_plan")) and not prior_meta and not approved_plan:
+            plan_route, plan_md, plan_prompt, plan_cfg = _execute_readonly_plan(
+                wt,
+                repo_dir,
+                logs_dir,
+                issue_num,
+                issue_title,
+                issue_body,
+                str(mission.get("comment_text") or "").strip(),
+                specs,
+                exhausted,
+            )
+            reset_wt(wt, base_sha)
+            (aw_dir / "plan_prompt.txt").write_text(plan_prompt, encoding="utf-8")
+            if plan_route is None:
+                write_outputs({"status": "quota_queued", "issue_number": issue_num})
+                return 0
+            approved_plan = plan_md
+            auto_plan_model = plan_route["model"]
+            auto_plan_vendor = plan_route["vendor"]
+            plan_hide_older = bool(plan_cfg.get("hide_older_comments", True))
+            (out_dir / "auto-plan.md").write_text(approved_plan + "\n", encoding="utf-8")
+
         def context_block() -> str:
             parts = [
                 f"## Mission\nRepository: {mission.get('repo', 'local')}. Worktree: {wt}. Issue #{issue_num}.\n",
                 f"### Issue #{issue_num}: {issue_title}\n\n{issue_body}\n",
             ]
+            if approved_plan:
+                parts.append(f"### Approved Implementation Plan\n\n{approved_plan}\n")
             for sid, sp in specs:
                 parts.append(f"### Spec {sid} ({sp.relative_to(repo_dir)})\n\n{sp.read_text(encoding='utf-8')}\n")
             parts.append("### Protected paths (never modify)\n" + "\n".join(f"- `{p}`" for p in protected_paths))
             return "\n".join(parts)
-
-        prior_meta = mission.get("prior_meta") if isinstance(mission.get("prior_meta"), dict) else None
-        proof_feedback = str(mission.get("proof_feedback") or "")
-        proof_repairs = 0
-        active_route: dict[str, str] | None = None
 
         if mode == "fix":
             test_commit = str(prior_meta.get("test_commit") or base_sha) if prior_meta else base_sha
@@ -1321,6 +1533,9 @@ def cmd_agent(args: argparse.Namespace) -> int:
             "oracle": oracle,
             "slice_specs": ",".join(spec_ids),
             "branch": branch,
+            "auto_plan_model": auto_plan_model,
+            "auto_plan_vendor": auto_plan_vendor,
+            "plan_hide_older_comments": plan_hide_older,
             "builder_engine": active_route["id"],
             "builder_model": active_route["model"],
             "builder_vendor": active_route["vendor"],
@@ -1609,9 +1824,28 @@ def cmd_verify_and_open_pr(args: argparse.Namespace) -> int:
     )
 
     closes_line = f"Closes #{issue_num}\n\n" if issue_num else ""
+    auto_plan_path = in_dir / "auto-plan.md"
+    auto_plan_md = auto_plan_path.read_text(encoding="utf-8").strip() if auto_plan_path.is_file() else ""
+    if auto_plan_md and issue_num:
+        _post_plan_comment(
+            gh_repo,
+            issue_num,
+            auto_plan_md,
+            str(meta.get("auto_plan_model") or "unknown"),
+            str(meta.get("auto_plan_vendor") or "unknown"),
+            "Auto-Plan (`auto_mode: full`)",
+            hide_older=bool(meta.get("plan_hide_older_comments", True)),
+        )
+    planner_row = (
+        f"| Planner | `{meta['auto_plan_model']}` (`{meta.get('auto_plan_vendor', 'unknown')}`) |\n"
+        if meta.get("auto_plan_model")
+        else ""
+    )
+    compact_meta = {k: v for k, v in meta.items() if k != "issue_body"}
     body = (
         f"Automated Mission for #{issue_num or meta.get('pr_number', 0)} ({meta.get('slice_specs') or 'mission'}) by `technoob-factory/.github`.\n\n"
         f"| Field | Value |\n| --- | --- |\n"
+        f"{planner_row}"
         f"| Builder | `{meta['builder_model']}` (`{meta['builder_vendor']}` / `{meta.get('builder_tier', 'executor')}`) |\n"
         f"| Base SHA | `{base_sha}` |\n"
         f"| Test Commit | `{test_commit}` |\n"
@@ -1619,7 +1853,7 @@ def cmd_verify_and_open_pr(args: argparse.Namespace) -> int:
         f"| Proof Repair Loop | `{meta.get('proof_repairs', 0)}/{meta.get('max_proof_repairs', 2)}` |\n"
         f"| Clean Verify | `{'RED -> GREEN PASS' if test_commit != base_sha else 'GREEN PASS'}` |\n\n"
         f"{closes_line}"
-        f"<!-- factory-build-meta: {json.dumps(meta, separators=(',', ':'))} -->\n"
+        f"<!-- factory-build-meta: {json.dumps(compact_meta, separators=(',', ':'))} -->\n"
     )
     clean_title = f"feat({meta.get('slice_specs') or 'mission'}): factory mission for #{issue_num or meta.get('pr_number', 0)}"
     existing_list = json.loads(gh("pr", "list", "-R", gh_repo, "--head", branch, "--state", "open", "--json", "number,url,isDraft,title"))
@@ -1882,15 +2116,15 @@ def cmd_safe_outputs(args: argparse.Namespace) -> int:
         pmeta = json.loads(meta_path.read_text(encoding="utf-8"))
         issue_num = int(pmeta["issue_number"])
         plan_md = redact_secrets((in_dir / "plan.md").read_text(encoding="utf-8")).strip()
-        if pmeta.get("hide_older_comments", True):
-            minimize_older_comments(gh_repo, issue_num, "<!-- factory-plan-comment -->")
-        comment_body = (
-            "<!-- factory-plan-comment -->\n"
-            "## 🧠 Implementation Plan\n\n"
-            f"_Planner: `{pmeta['model']}` (`{pmeta['vendor']}`) — read-only inspection_\n\n"
-            f"{plan_md}\n"
+        _post_plan_comment(
+            gh_repo,
+            issue_num,
+            plan_md,
+            str(pmeta["model"]),
+            str(pmeta["vendor"]),
+            "read-only inspection",
+            hide_older=bool(pmeta.get("hide_older_comments", True)),
         )
-        gh("issue", "comment", str(issue_num), "-R", gh_repo, "--body-file", "-", input_text=comment_body)
         if pmeta.get("comment_id"):
             add_reaction(gh_repo, comment_id=int(pmeta["comment_id"]), content="hooray")
         else:
@@ -1994,7 +2228,7 @@ def cmd_safe_outputs(args: argparse.Namespace) -> int:
 
     if verdict != "PASS":
         if meta.get("mode", "build") == "build" and repairs < max_repairs and issue_num:
-            gh("workflow", "run", "factory.yml", "-R", gh_repo, "--ref", "main", "-f", f"issue_number={issue_num}")
+            gh("workflow", "run", "factory.yml", "-R", gh_repo, "--ref", "main", "-f", f"issue_number={issue_num}", "-f", "mode=build-only")
             print(f"factory: proof verdict {verdict}; triggered automatic repair pass {repairs + 1}/{max_repairs}")
         else:
             print(f"factory: proof verdict {verdict}; keeping PR #{pr_num} in Draft/WIP awaiting /fix")
@@ -2098,6 +2332,7 @@ def main() -> int:
     p_act.add_argument("--out-dir", required=True)
     p_act.add_argument("--event-name", default="")
     p_act.add_argument("--issue-number", default="")
+    p_act.add_argument("--mode", default="")
     p_act.add_argument("--draft", default="")
 
     p_agent = sub.add_parser("agent")

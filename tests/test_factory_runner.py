@@ -319,6 +319,236 @@ class FactoryRunnerTest(unittest.TestCase):
             self.assertTrue(any("--title" in c and "feat: test" in c for c in edit_calls))
             self.assertTrue(any("--remove-label" in c and "draft" in c for c in edit_calls))
 
+    def test_auto_mode_normalization_and_resolve_issue_mode(self) -> None:
+        self.assertEqual(fr.normalize_auto_mode("full"), "full")
+        self.assertEqual(fr.normalize_auto_mode("plan-build-fix"), "full")
+        self.assertEqual(fr.normalize_auto_mode("plan-only"), "plan-only")
+        self.assertEqual(fr.normalize_auto_mode("build-only"), "build-only")
+        self.assertEqual(fr.normalize_auto_mode("manual"), "manual")
+        self.assertEqual(fr.normalize_auto_mode(""), "full")
+
+        # Default repo_auto_mode=full -> build with auto_plan=True when no prior plan or PR
+        self.assertEqual(
+            fr.resolve_issue_mode(
+                event_name="issues", event_action="opened", added_label="", issue_labels=set(),
+                repo_auto_mode="full", dispatch_mode="", slash_cmd="", has_existing_plan=False, has_open_pr=False,
+            ),
+            ("build", True, ""),
+        )
+        # plan-only repo on opened -> plan (once); if existing plan present -> noop
+        self.assertEqual(
+            fr.resolve_issue_mode(
+                event_name="issues", event_action="opened", added_label="", issue_labels=set(),
+                repo_auto_mode="plan-only", dispatch_mode="", slash_cmd="", has_existing_plan=False, has_open_pr=False,
+            ),
+            ("plan", False, ""),
+        )
+        self.assertEqual(
+            fr.resolve_issue_mode(
+                event_name="issues", event_action="labeled", added_label="factory:plan", issue_labels={"factory:plan"},
+                repo_auto_mode="full", dispatch_mode="", slash_cmd="", has_existing_plan=True, has_open_pr=False,
+            )[0],
+            "noop",
+        )
+        # manual repo or no-agent -> noop on open
+        self.assertEqual(
+            fr.resolve_issue_mode(
+                event_name="issues", event_action="opened", added_label="", issue_labels=set(),
+                repo_auto_mode="manual", dispatch_mode="", slash_cmd="", has_existing_plan=False, has_open_pr=False,
+            )[0],
+            "noop",
+        )
+        self.assertEqual(
+            fr.resolve_issue_mode(
+                event_name="issues", event_action="opened", added_label="", issue_labels={"no-agent", "factory:auto"},
+                repo_auto_mode="full", dispatch_mode="", slash_cmd="", has_existing_plan=False, has_open_pr=False,
+            )[0],
+            "noop",
+        )
+        # Label overrides on opened
+        self.assertEqual(
+            fr.resolve_issue_mode(
+                event_name="issues", event_action="opened", added_label="", issue_labels={"factory:build"},
+                repo_auto_mode="full", dispatch_mode="", slash_cmd="", has_existing_plan=False, has_open_pr=False,
+            ),
+            ("build", False, ""),
+        )
+        self.assertEqual(
+            fr.resolve_issue_mode(
+                event_name="issues", event_action="opened", added_label="", issue_labels={"factory:plan"},
+                repo_auto_mode="full", dispatch_mode="", slash_cmd="", has_existing_plan=False, has_open_pr=False,
+            ),
+            ("plan", False, ""),
+        )
+        # workflow_dispatch on plan-only repo when an open PR already exists -> repairs open PR in build-only
+        self.assertEqual(
+            fr.resolve_issue_mode(
+                event_name="workflow_dispatch", event_action="", added_label="", issue_labels=set(),
+                repo_auto_mode="plan-only", dispatch_mode="default", slash_cmd="", has_existing_plan=False, has_open_pr=True,
+            ),
+            ("build", False, ""),
+        )
+        # /auto command enables auto_plan when no plan or open PR exists
+        self.assertEqual(
+            fr.resolve_issue_mode(
+                event_name="issue_comment", event_action="created", added_label="", issue_labels=set(),
+                repo_auto_mode="manual", dispatch_mode="", slash_cmd="/auto", has_existing_plan=False, has_open_pr=False,
+            ),
+            ("build", True, ""),
+        )
+
+    def test_activate_reuses_existing_plan_comment_on_build(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            out = Path(tmp) / "out"
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            (repo / ".github" / "workflows" / "factory.md").write_text(
+                "---\noracle: iris\nrole: document\nauto_mode: plan-only\nred_cmd: make verify\n---\n\n# Doc\n",
+                encoding="utf-8",
+            )
+            ev_path = Path(tmp) / "event.json"
+            ev_path.write_text(
+                json.dumps({
+                    "comment": {"id": 55, "body": "/build proceed now", "user": {"login": "wasawaz"}},
+                    "issue": {"number": 14},
+                }),
+                encoding="utf-8",
+            )
+
+            plan_comment = (
+                "<!-- factory-plan-comment -->\n"
+                "## 🧠 Implementation Plan\n\n"
+                "_Planner: `claude-opus-5-5-high` (`anthropic`) — read-only inspection_\n\n"
+                "1. Update docs safely.\n"
+            )
+
+            def fake_gh(*args, input_text=None):
+                if args[:2] == ("issue", "view"):
+                    return json.dumps({
+                        "number": 14, "title": "Update docs", "body": "Body", "state": "OPEN", "labels": [],
+                        "comments": [{"body": plan_comment}],
+                    })
+                if args[:2] == ("pr", "list"):
+                    return "[]"
+                return ""
+
+            with (
+                mock.patch.object(fr, "gh", side_effect=fake_gh),
+                mock.patch.dict(os.environ, {
+                    "GH_REPO": "technoob-factory/template-document",
+                    "GITHUB_EVENT_NAME": "issue_comment",
+                    "GITHUB_EVENT_PATH": str(ev_path),
+                    "GITHUB_OUTPUT": str(Path(tmp) / "gh_out"),
+                }),
+            ):
+                rc = fr.cmd_activate(mock.Mock(repo_dir=str(repo), out_dir=str(out), event_name="issue_comment", issue_number="", mode="", draft="false"))
+                self.assertEqual(rc, 0)
+                mission = json.loads((out / "mission.json").read_text(encoding="utf-8"))
+                self.assertEqual(mission["mode"], "build")
+                self.assertIs(mission["auto_plan"], False)
+                self.assertEqual(mission["existing_plan"], "1. Update docs safely.")
+
+    def test_auto_plan_build_runs_planner_injects_plan_and_posts_issue_comment(self) -> None:
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            out = Path(tmp) / "out"
+            verify_out = Path(tmp) / "verify-out"
+            mission_path = Path(tmp) / "mission.json"
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            (repo / ".github" / "workflows" / "factory.md").write_text(
+                "---\noracle: atlas\nrole: ops\nauto_mode: full\ncapture_in_build: false\nred_cmd: make verify\n---\n\n# Ops\n",
+                encoding="utf-8",
+            )
+            (repo / "Makefile").write_text("install:\n\t@true\ncontract:\n\t@true\nverify:\n\t@true\n", encoding="utf-8")
+            (repo / "README.md").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            subprocess.run(["git", "branch", "-M", "main"], cwd=repo, check=True)
+
+            mission_path.write_text(json.dumps({
+                "noop": False,
+                "mode": "build",
+                "repo": "technoob-factory/factory-ops",
+                "issue_number": 21,
+                "auto_plan": True,
+                "existing_plan": "",
+                "issue": {"number": 21, "title": "Add badge", "body": "Update README"},
+            }), encoding="utf-8")
+
+            captured_impl_prompt: list[str] = []
+
+            def fake_discover(role="implement", escalate=False):
+                if role == "plan":
+                    return [{"id": "claude-opus", "cli": "claude", "model": "claude-opus-5-5", "vendor": "anthropic", "tier": "flagship", "effort": "high"}]
+                return [{"id": "agy-hydrogen", "cli": "agy", "model": "gemini-4-hydrogen-high", "vendor": "google", "tier": "executor", "effort": "high"}]
+
+            def fake_waterfall(routes, exhausted, prompt_text, wt, checkpoint_ref, log_dir, tag, readonly=False, allow_repo_read=False):
+                if tag == "plan":
+                    return routes[0], "1. Edit `README.md`\n2. Run `make verify`"
+                captured_impl_prompt.append(prompt_text)
+                (wt / "README.md").write_text("v2\n", encoding="utf-8")
+                return routes[0], "ok"
+
+            with (
+                mock.patch.object(fr, "discover_routes", side_effect=fake_discover),
+                mock.patch.object(fr, "run_with_waterfall", side_effect=fake_waterfall),
+            ):
+                rc = fr.cmd_agent(mock.Mock(repo_dir=str(repo), mission_json=str(mission_path), out_dir=str(out)))
+                self.assertEqual(rc, 0)
+                self.assertTrue((out / "auto-plan.md").is_file())
+                self.assertIn("1. Edit `README.md`", (out / "auto-plan.md").read_text(encoding="utf-8"))
+                self.assertTrue(captured_impl_prompt)
+                self.assertIn("### Approved Implementation Plan", captured_impl_prompt[0])
+                self.assertIn("1. Edit `README.md`", captured_impl_prompt[0])
+                meta = json.loads((out / "build-meta.json").read_text(encoding="utf-8"))
+                self.assertEqual(meta["auto_plan_model"], "claude-opus-5-5")
+
+            # Now check cmd_verify_and_open_pr posts <!-- factory-plan-comment --> to Issue #21 and strips issue_body from PR meta
+            gh_calls = []
+            pr_created = False
+
+            def fake_gh(*args, input_text=None):
+                nonlocal pr_created
+                gh_calls.append((args, input_text))
+                if args[:2] == ("pr", "list"):
+                    return json.dumps([{"number": 30, "url": "https://github.com/o/r/pull/30"}]) if pr_created else "[]"
+                if args[:2] == ("pr", "create"):
+                    pr_created = True
+                    return ""
+                if args[:2] == ("pr", "view"):
+                    return json.dumps({"url": "https://github.com/o/r/pull/30"})
+                if args[:1] == ("api",) and "comments" in str(args[1]):
+                    return "[]"
+                return ""
+
+            # Replace git push with no-op while letting bundle/worktree git commands work cleanly
+            real_git = fr.git
+
+            def fake_git(cwd, *args, check=True):
+                if "push" in args:
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                return real_git(cwd, *args, check=check)
+
+            with (
+                mock.patch.object(fr, "assert_clean_runner"),
+                mock.patch.object(fr, "post_ingest"),
+                mock.patch.object(fr, "gh", side_effect=fake_gh),
+                mock.patch.object(fr, "git", side_effect=fake_git),
+                mock.patch.dict(os.environ, {"GH_REPO": "technoob-factory/factory-ops", "GH_TOKEN": "tok"}),
+            ):
+                rc2 = fr.cmd_verify_and_open_pr(mock.Mock(repo_dir=str(repo), in_dir=str(out), out_dir=str(verify_out), build_status="built", issue_number="21"))
+                self.assertEqual(rc2, 0)
+                issue_comments = [c[1] for c in gh_calls if c[0][:2] == ("issue", "comment") and c[1]]
+                self.assertTrue(any("<!-- factory-plan-comment -->" in b and "Auto-Plan" in b for b in issue_comments))
+                pr_creates = [c[1] for c in gh_calls if c[0][:2] == ("pr", "create") and c[1]]
+                self.assertTrue(pr_creates)
+                self.assertIn("| Planner | `claude-opus-5-5` (`anthropic`) |", pr_creates[0])
+                self.assertNotIn('"issue_body"', pr_creates[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,11 @@ on:
         required: false
         default: ""
         type: string
+      mode:
+        description: "Optional execution switch (default | full | plan-only | build-only)"
+        required: false
+        default: ""
+        type: string
       draft:
         description: "Keep PR in Draft state even after Blind Proof PASS"
         required: false
@@ -66,6 +71,7 @@ jobs:
             --out-dir "$RUNNER_TEMP/activate" \
             --event-name "${{ github.event_name }}" \
             --issue-number "${{ inputs.issue_number }}" \
+            --mode "${{ inputs.mode }}" \
             --draft "${{ inputs.draft }}"
 
       - name: Redact sanitized activation payload
@@ -180,6 +186,7 @@ jobs:
           path: |
             ${{ runner.temp }}/out/candidate.bundle
             ${{ runner.temp }}/out/build-meta.json
+            ${{ runner.temp }}/out/auto-plan.md
             ${{ runner.temp }}/out/capture-evidence/
           if-no-files-found: error
           retention-days: 3
