@@ -294,7 +294,11 @@ def post_ingest(
         base.rstrip("/") + "/api/v1/missions/events",
         data=json.dumps(payload).encode("utf-8"),
         method="POST",
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "technoob-factory-runner/1.0",
+        },
     )
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -984,7 +988,13 @@ def cmd_publish_and_merge(args: argparse.Namespace) -> int:
         comment_lines.extend(["", "### Findings", ""])
         for f in parsed["findings"]:
             comment_lines.append(f"- **[{f['severity']}]** `{f['file_line']}` — {f['message']}")
-    gh("pr", "comment", str(pr_num), "-R", gh_repo, "--body-file", "-", input_text="\n".join(comment_lines) + "\n")
+    pr_info = json.loads(gh("pr", "view", str(pr_num), "-R", gh_repo, "--json", "body,comments"))
+    already_commented = any(
+        "<!-- factory-proof-verdict -->" in (c.get("body") or "") and cand_head in (c.get("body") or "")
+        for c in (pr_info.get("comments") or [])
+    )
+    if not already_commented:
+        gh("pr", "comment", str(pr_num), "-R", gh_repo, "--body-file", "-", input_text="\n".join(comment_lines) + "\n")
 
     post_ingest(
         repo=gh_repo,
@@ -1025,9 +1035,12 @@ def cmd_publish_and_merge(args: argparse.Namespace) -> int:
     if verify_state != "SUCCESS":
         raise SystemExit(f"refusing auto-merge: verify on {cand_head} is {verify_state}")
 
-    refs = int(gh("pr", "view", str(pr_num), "-R", gh_repo, "--json", "closingIssuesReferences", "-q", ".closingIssuesReferences | length").strip())
-    if refs < 1:
-        raise SystemExit(f"refusing auto-merge: PR #{pr_num} has no closingIssuesReferences")
+    pr_body = str(pr_info.get("body") or "")
+    if not re.search(rf"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#{issue_num}\b", pr_body):
+        raise SystemExit(f"refusing auto-merge: PR #{pr_num} body does not close #{issue_num}")
+    issue_json = json.loads(gh("api", f"repos/{gh_repo}/issues/{issue_num}"))
+    if "pull_request" in issue_json or not isinstance(issue_json.get("number"), int):
+        raise SystemExit(f"refusing auto-merge: #{issue_num} is not a real GitHub Issue")
 
     # Squash merge pinned to cand_head
     for _ in range(4):
@@ -1041,6 +1054,13 @@ def cmd_publish_and_merge(args: argparse.Namespace) -> int:
             raise
     merge_oid = gh("pr", "view", str(pr_num), "-R", gh_repo, "--json", "mergeCommit", "-q", ".mergeCommit.oid").strip()
     final_sha = merge_oid if SHA_RE.match(merge_oid) else cand_head
+
+    # GitHub does not auto-close linked issues on PRs authored by app/github-actions.
+    try:
+        if str(issue_json.get("state", "")).lower() == "open":
+            gh("issue", "close", str(issue_num), "-R", gh_repo, "--comment", f"Auto-merged via #{pr_num} (`{final_sha}`).")
+    except RuntimeError:
+        pass
 
     for lbl in ("factory:queued", "factory:run"):
         try:
