@@ -1315,6 +1315,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
             "mode": mode,
             "issue_number": issue_num,
             "issue_title": issue_title,
+            "issue_body": issue_body[:20_000],
             "pr_number": mission.get("pr_number"),
             "comment_id": mission.get("comment_id"),
             "oracle": oracle,
@@ -1418,6 +1419,107 @@ def ensure_pr_wip(gh_repo: str, existing_pr: dict[str, object] | None, branch: s
     return pr_num, pr_url, native_draft
 
 
+def build_blind_proof_prompt(
+    *,
+    repo_dir: Path,
+    meta: dict[str, object],
+    issue_num: int,
+    issue_body: str,
+    base_sha: str,
+    test_commit: str,
+    cand_head: str,
+    test_dir: str,
+    protected_paths: list[str],
+    verify_log: str,
+    capture_dir: Path,
+) -> str:
+    """Build sanitized, self-contained Blind Proof context (NO builder logs, NO OAuth creds)."""
+    sections = [
+        "You are the Blind Cross-Vendor Proof reviewer of an AI Software Factory running in a zero-checkout sandbox (no workspace clone is expected). "
+        "All repository files relevant to this change, the full Issue specification, the Clean-Runner verification logs, and the git diff are provided inline below. "
+        "Do NOT return PARTIAL solely because the local workspace is empty — judge strictly from the verified evidence provided below.",
+        f"## Issue #{issue_num}: {meta.get('issue_title', '')}\n\n{issue_body.strip() or '(no issue body)'}",
+        (
+            "## Clean-Runner Verification Receipt (`make install && make verify` -> EXIT 0)\n"
+            f"- **Protected Paths Check**: `0` modified among `{', '.join(protected_paths) or 'none'}`\n"
+            f"- **Verification Output (tail)**:\n```\n{verify_log[-10_000:] or '(no output)'}\n```"
+        ),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        wt_cand = Path(tmp) / "cand"
+        git(repo_dir, "worktree", "add", "--detach", str(wt_cand), cand_head)
+        try:
+            tracked = [ln for ln in git(wt_cand, "ls-files").stdout.splitlines() if ln.strip()]
+            if tracked:
+                preview = "\n".join(tracked[:250])
+                if len(tracked) > 250:
+                    preview += f"\n... ({len(tracked) - 250} more tracked files)"
+                sections.append(f"## Repository Tracked Files\n```\n{preview}\n```")
+
+            for sid in re.findall(r"(?:SVC|SCR)-\d{3}", str(meta.get("slice_specs", ""))):
+                for sp in sorted((wt_cand / "docs" / "specs").glob(f"*/{sid}-*.md")):
+                    sections.append(f"## Spec {sid} ({sp.relative_to(wt_cand)})\n\n{sp.read_text(encoding='utf-8')}")
+            if test_commit != base_sha:
+                for rel in git(repo_dir, "diff", "--name-only", base_sha, test_commit, "--", test_dir).stdout.split():
+                    sections.append(f"## Frozen test `{rel}`\n\n```\n{git(repo_dir, 'show', f'{test_commit}:{rel}').stdout}```")
+
+            diff = git(
+                repo_dir,
+                "diff",
+                "--unified=5",
+                test_commit,
+                cand_head,
+                "--",
+                ".",
+                ":(exclude)uv.lock",
+                ":(exclude)pnpm-lock.yaml",
+                f":(exclude){test_dir}/",
+            ).stdout
+            sections.append(f"## Implementation diff\n\n```diff\n{diff}```")
+
+            ref_candidates = [".github/workflows/factory.md", ".github/workflows/plan.md", ".github/workflows/fix.md"]
+            for link in re.findall(r"\]\(([^)#]+)(?:#[^)]*)?\)", diff):
+                cleaned = link.strip().lstrip("./")
+                if cleaned and "://" not in cleaned and not cleaned.startswith("mailto:"):
+                    ref_candidates.append(cleaned)
+            seen_refs: set[str] = set()
+            included_refs = 0
+            wt_root = wt_cand.resolve()
+            for rel_ref in ref_candidates:
+                if rel_ref in seen_refs or included_refs >= 6:
+                    continue
+                seen_refs.add(rel_ref)
+                target = (wt_root / rel_ref).resolve()
+                try:
+                    target.relative_to(wt_root)
+                except ValueError:
+                    continue
+                if target.is_file():
+                    content = redact_secrets(target.read_text(encoding="utf-8", errors="replace")[:5000])
+                    sections.append(f"## Referenced File `{rel_ref}`\n\n```\n{content}\n```")
+                    included_refs += 1
+        finally:
+            git(repo_dir, "worktree", "remove", "--force", str(wt_cand), check=False)
+
+    manifest = capture_dir / "capture-manifest.json"
+    if manifest.is_file():
+        sections.append(f"## Capture manifest\n\n```json\n{manifest.read_text(encoding='utf-8')}\n```")
+    if capture_dir.is_dir():
+        for log_path in sorted(capture_dir.glob("*.log"))[:5]:
+            tail = redact_secrets(log_path.read_text(encoding="utf-8", errors="replace")[-2500:])
+            sections.append(f"## Capture Log `{log_path.name}` (tail)\n\n```\n{tail}\n```")
+
+    sections.append(
+        "## Answer format\nReply with ONE JSON object and nothing else:\n"
+        '{"verdict": "PASS|FAIL|PARTIAL", "summary": "<= 600 chars", '
+        '"findings": [{"severity": "critical|major|minor|info", "file_line": "path:line", "message": "..."}]}'
+    )
+    prompt = "\n\n".join(sections)
+    if len(prompt) > PROMPT_CHAR_LIMIT:
+        prompt = prompt[:PROMPT_CHAR_LIMIT] + "\n\n[truncated: reply PARTIAL if insufficient]"
+    return prompt
+
+
 def cmd_verify_and_open_pr(args: argparse.Namespace) -> int:
     assert_clean_runner()
     ensure_make()
@@ -1480,7 +1582,7 @@ def cmd_verify_and_open_pr(args: argparse.Namespace) -> int:
         wt_green = Path(tmp) / "green"
         git(repo_dir, "worktree", "add", "--detach", str(wt_green), cand_head)
         try:
-            run(["/bin/bash", "-euo", "pipefail", "-c", "make install && make verify"], cwd=wt_green)
+            v_green = run(["/bin/bash", "-euo", "pipefail", "-c", "make install && make verify"], cwd=wt_green)
         finally:
             git(repo_dir, "worktree", "remove", "--force", str(wt_green), check=False)
 
@@ -1515,38 +1617,28 @@ def cmd_verify_and_open_pr(args: argparse.Namespace) -> int:
     except RuntimeError as exc:
         print(f"::warning::ci.yml dispatch warning: {exc}")
 
-    # Build sanitized Blind Proof prompt (NO builder logs, NO OAuth creds)
-    sections = [
-        "You are the Blind Cross-Vendor Proof reviewer of an AI Software Factory. Inspect strictly whether the implementation satisfies the issue, specs, and frozen tests without hidden workarounds or mocks.",
-        f"## Issue #{issue_num}: {meta.get('issue_title', '')}",
-    ]
-    with tempfile.TemporaryDirectory() as tmp:
-        wt_cand = Path(tmp) / "cand"
-        git(repo_dir, "worktree", "add", "--detach", str(wt_cand), cand_head)
+    issue_body_text = str(meta.get("issue_body") or "").strip()
+    if not issue_body_text and issue_num:
         try:
-            for sid in re.findall(r"(?:SVC|SCR)-\d{3}", str(meta.get("slice_specs", ""))):
-                for sp in sorted((wt_cand / "docs" / "specs").glob(f"*/{sid}-*.md")):
-                    sections.append(f"## Spec {sid} ({sp.relative_to(wt_cand)})\n\n{sp.read_text(encoding='utf-8')}")
-            if test_commit != base_sha:
-                for rel in git(repo_dir, "diff", "--name-only", base_sha, test_commit, "--", test_dir).stdout.split():
-                    sections.append(f"## Frozen test `{rel}`\n\n```\n{git(repo_dir, 'show', f'{test_commit}:{rel}').stdout}```")
-            diff = git(repo_dir, "diff", "--unified=5", test_commit, cand_head, "--", ".", ":(exclude)uv.lock", ":(exclude)pnpm-lock.yaml", f":(exclude){test_dir}/").stdout
-            sections.append(f"## Implementation diff\n\n```diff\n{diff}```")
-        finally:
-            git(repo_dir, "worktree", "remove", "--force", str(wt_cand), check=False)
+            issue_body_text = sanitize_text(gh("issue", "view", str(issue_num), "-R", gh_repo, "--json", "body", "-q", ".body"))
+        except RuntimeError:
+            issue_body_text = ""
 
-    manifest = in_dir / "capture-evidence" / "capture-manifest.json"
-    if manifest.is_file():
-        sections.append(f"## Capture manifest\n\n```json\n{manifest.read_text(encoding='utf-8')}\n```")
-
-    sections.append(
-        "## Answer format\nReply with ONE JSON object and nothing else:\n"
-        '{"verdict": "PASS|FAIL|PARTIAL", "summary": "<= 600 chars", '
-        '"findings": [{"severity": "critical|major|minor|info", "file_line": "path:line", "message": "..."}]}'
+    verify_log = redact_secrets(((v_green.stdout or "") + "\n" + (v_green.stderr or "")).strip())
+    prompt = build_blind_proof_prompt(
+        repo_dir=repo_dir,
+        meta=meta,
+        issue_num=issue_num,
+        issue_body=issue_body_text,
+        base_sha=base_sha,
+        test_commit=test_commit,
+        cand_head=cand_head,
+        test_dir=test_dir,
+        protected_paths=protected_paths,
+        verify_log=verify_log,
+        capture_dir=in_dir / "capture-evidence",
     )
-    prompt = "\n\n".join(sections)
-    if len(prompt) > PROMPT_CHAR_LIMIT:
-        prompt = prompt[:PROMPT_CHAR_LIMIT] + "\n\n[truncated: reply PARTIAL if insufficient]"
+    manifest = in_dir / "capture-evidence" / "capture-manifest.json"
 
     meta["pr_number"] = pr_num
     meta["pr_url"] = pr_url

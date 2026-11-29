@@ -191,6 +191,50 @@ class FactoryRunnerTest(unittest.TestCase):
                 fr.cmd_safe_outputs(mock.Mock(mode="build", in_dir=str(in_dir), raw_dir=str(raw_dir), issue_number="9", pr_number="10"))
                 self.assertFalse(any(c[0][:3] == ("workflow", "run", "factory.yml") for c in gh_calls))
 
+    def test_build_blind_proof_prompt_includes_context_without_checkout(self) -> None:
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            cap = Path(tmp) / "cap"
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            cap.mkdir()
+            (repo / "README.md").write_text("# App\n", encoding="utf-8")
+            (repo / ".github" / "workflows" / "plan.md").write_text("---\ncommand: plan\n---\n# Plan\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+            (repo / "README.md").write_text("# App\nSee [plan](.github/workflows/plan.md)\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "docs"], cwd=repo, check=True)
+            cand_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+            (cap / "capture-manifest.json").write_text('{"status":"passed"}', encoding="utf-8")
+            (cap / "unittest.log").write_text("Ran 21 tests - OK", encoding="utf-8")
+
+            prompt = fr.build_blind_proof_prompt(
+                repo_dir=repo,
+                meta={"issue_title": "Docs update", "slice_specs": ""},
+                issue_num=6,
+                issue_body="Document `.github/workflows/plan.md` in README.md",
+                base_sha=base_sha,
+                test_commit=base_sha,
+                cand_head=cand_head,
+                test_dir="tests",
+                protected_paths=[".github/"],
+                verify_log="21 tests OK",
+                capture_dir=cap,
+            )
+            self.assertIn("Document `.github/workflows/plan.md` in README.md", prompt)
+            self.assertIn("Clean-Runner Verification Receipt", prompt)
+            self.assertIn("21 tests OK", prompt)
+            self.assertIn("Repository Tracked Files", prompt)
+            self.assertIn("## Referenced File `.github/workflows/plan.md`", prompt)
+            self.assertIn("## Capture Log `unittest.log` (tail)", prompt)
+
     def test_sanitize_and_redact_secrets(self) -> None:
         dirty = "Hi @wasawaz check `@ok` <script>alert(1)</script> <!-- hidden -->!"
         clean = fr.sanitize_text(dirty)
