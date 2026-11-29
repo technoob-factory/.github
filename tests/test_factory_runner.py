@@ -235,6 +235,33 @@ class FactoryRunnerTest(unittest.TestCase):
             self.assertIn("## Referenced File `.github/workflows/plan.md`", prompt)
             self.assertIn("## Capture Log `unittest.log` (tail)", prompt)
 
+    def test_update_ref_bundles_even_when_branch_checked_out_in_main_worktree(self) -> None:
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            wt = Path(tmp) / "wt"
+            repo.mkdir()
+            (repo / "README.md").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q", "-b", "factory/issue-6"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "v1"], cwd=repo, check=True)
+            base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "--detach", str(wt), base_sha], check=True)
+            (wt / "README.md").write_text("v2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(wt), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(wt), "config", "user.email", "test@example.com"], check=True)
+            subprocess.run(["git", "-C", str(wt), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(wt), "commit", "-q", "-m", "v2"], check=True)
+            cand_head = subprocess.run(["git", "-C", str(wt), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+
+            fr.git(wt, "update-ref", "refs/heads/factory/issue-6", cand_head)
+            bundle = Path(tmp) / "candidate.bundle"
+            fr.git(wt, "bundle", "create", str(bundle), "refs/heads/factory/issue-6", f"^{base_sha}")
+            self.assertTrue(bundle.is_file())
+
     def test_sanitize_and_redact_secrets(self) -> None:
         dirty = "Hi @wasawaz check `@ok` <script>alert(1)</script> <!-- hidden -->!"
         clean = fr.sanitize_text(dirty)

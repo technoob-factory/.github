@@ -1294,7 +1294,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
             raise SystemExit("capture modified tracked files")
 
         branch = str(mission.get("pr_head_ref") or f"factory/issue-{issue_num}")
-        git(wt, "branch", "-f", branch, cand_head)
+        git(wt, "update-ref", f"refs/heads/{branch}", cand_head)
         git(wt, "bundle", "create", str(out_dir / "candidate.bundle"), f"refs/heads/{branch}", f"^{base_sha}")
 
         aw_patch = git(wt, "diff", "--binary", base_sha, cand_head).stdout
