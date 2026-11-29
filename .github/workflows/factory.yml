@@ -1,0 +1,353 @@
+name: factory-core
+
+on:
+  workflow_call:
+    inputs:
+      issue_number:
+        description: "Optional Issue number (falls back to oldest open factory:queued issue)"
+        required: false
+        default: ""
+        type: string
+    secrets:
+      MISSION_INGEST_URL:
+        required: false
+      MISSION_INGEST_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build
+    runs-on: factory-k8s-agent-runner
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      status: ${{ steps.build.outputs.status }}
+      issue_number: ${{ steps.build.outputs.issue_number }}
+      cand_head: ${{ steps.build.outputs.cand_head }}
+      builder_model: ${{ steps.build.outputs.builder_model }}
+      builder_vendor: ${{ steps.build.outputs.builder_vendor }}
+      toolchains: ${{ steps.resolve.outputs.toolchains }}
+    steps:
+      - name: Checkout target repo
+        uses: actions/checkout@v4
+        with:
+          path: repo
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Checkout centralized factory runner
+        uses: actions/checkout@v4
+        with:
+          repository: technoob-factory/.github
+          path: _factory
+          persist-credentials: false
+
+      - name: Canary RB1 auth isolation
+        run: /usr/local/bin/canary-rb1-auth-isolation.sh
+
+      - name: Resolve Mission & toolchains
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_ISSUE: ${{ inputs.issue_number }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 - <<'PY' "$RUNNER_TEMP/mission.json" >> "$GITHUB_OUTPUT"
+          import json, os, re, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, os.path.join(os.environ["GITHUB_WORKSPACE"], "_factory", "runner"))
+          import factory_runner as fr
+
+          repo = os.environ["GH_REPO"]
+          repo_dir = Path(os.environ["GITHUB_WORKSPACE"]) / "repo"
+          cfg, _ = fr.load_factory_md(repo_dir)
+          tc = [str(x).strip() for x in (cfg.get("toolchains") or []) if str(x).strip()]
+          print("toolchains=" + ("," + ",".join(tc) + "," if tc else ""))
+
+          issue_num = os.environ.get("INPUT_ISSUE", "").strip()
+          if not issue_num:
+              queued = json.loads(fr.gh("issue", "list", "-R", repo, "--label", "factory:queued", "--state", "open", "--limit", "5", "--json", "number"))
+              if not queued:
+                  json.dump({"noop": True, "reason": "no queued issues"}, open(sys.argv[1], "w"))
+                  raise SystemExit(0)
+              issue_num = str(sorted(queued, key=lambda x: int(x["number"]))[0]["number"])
+
+          issue = json.loads(fr.gh("issue", "view", issue_num, "-R", repo, "--json", "number,title,body,state,labels"))
+          labels = {lbl["name"] for lbl in (issue.get("labels") or [])}
+          if issue.get("state") != "OPEN" or ("no-agent" in labels and os.environ.get("EVENT_NAME") != "workflow_dispatch"):
+              json.dump({"noop": True, "issue_number": issue_num, "reason": "closed or no-agent"}, open(sys.argv[1], "w"))
+              raise SystemExit(0)
+
+          prs = json.loads(fr.gh("pr", "list", "-R", repo, "--head", f"factory/issue-{issue_num}", "--state", "open", "--json", "number,headRefOid,body,comments"))
+          prior_meta, proof_feedback = None, ""
+          if prs:
+              pr = prs[0]
+              verdicts = [c.get("body") or "" for c in (pr.get("comments") or []) if "<!-- factory-proof-verdict -->" in (c.get("body") or "")]
+              if not verdicts:
+                  if os.environ.get("EVENT_NAME") != "workflow_dispatch":
+                      json.dump({"noop": True, "issue_number": issue_num, "reason": "open PR awaiting proof"}, open(sys.argv[1], "w"))
+                      raise SystemExit(0)
+              else:
+                  latest = verdicts[-1]
+                  if "## Blind Proof Verdict: PASS" in latest:
+                      json.dump({"noop": True, "issue_number": issue_num, "reason": "PR already PASS"}, open(sys.argv[1], "w"))
+                      raise SystemExit(0)
+                  m = re.search(r"<!-- factory-build-meta: (\{.*?\}) -->", pr.get("body") or "")
+                  if m:
+                      prior_meta = json.loads(m.group(1))
+                      prior_meta["cand_head"] = pr["headRefOid"]
+                      proof_feedback = "\n".join(
+                          ln for ln in latest.splitlines()
+                          if not ln.startswith("| Proof Model |") and not ln.startswith("| Builder Model |")
+                      )
+
+          json.dump({
+              "noop": False,
+              "repo": repo,
+              "issue_number": int(issue_num),
+              "issue": issue,
+              "prior_meta": prior_meta,
+              "proof_feedback": proof_feedback,
+          }, open(sys.argv[1], "w"), indent=2)
+          PY
+
+      - name: Setup uv toolchain
+        if: contains(steps.resolve.outputs.toolchains, ',uv,')
+        uses: astral-sh/setup-uv@v5
+
+      - name: Setup pnpm toolchain
+        if: contains(steps.resolve.outputs.toolchains, ',pnpm,')
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js toolchain
+        if: contains(steps.resolve.outputs.toolchains, ',pnpm,') || contains(steps.resolve.outputs.toolchains, ',node,')
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Go toolchain
+        if: contains(steps.resolve.outputs.toolchains, ',go,')
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Build & Capture under agent auth lock (auto-waterfall across vendors)
+        id: build
+        env:
+          AGENT_LOCK_TIMEOUT_SEC: "3600"
+        run: |
+          /usr/local/bin/with-agent-auth-lock.sh python3 "$GITHUB_WORKSPACE/_factory/runner/factory_runner.py" build \
+            --repo-dir "$GITHUB_WORKSPACE/repo" \
+            --mission-json "$RUNNER_TEMP/mission.json" \
+            --out-dir "$RUNNER_TEMP/out"
+
+      - name: Upload candidate bundle
+        if: steps.build.outputs.status == 'built'
+        uses: actions/upload-artifact@v4
+        with:
+          name: factory-candidate-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/out/candidate.bundle
+            ${{ runner.temp }}/out/build-meta.json
+            ${{ runner.temp }}/out/capture-evidence/
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Ingest build event
+        if: steps.build.outputs.status == 'built'
+        env:
+          MISSION_INGEST_URL: ${{ secrets.MISSION_INGEST_URL }}
+          MISSION_INGEST_TOKEN: ${{ secrets.MISSION_INGEST_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          sys.path.insert(0, os.path.join(os.environ["GITHUB_WORKSPACE"], "_factory", "runner"))
+          import factory_runner as fr
+          meta = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "out", "build-meta.json")))
+          fr.post_ingest(
+              repo=os.environ["GITHUB_REPOSITORY"],
+              issue_number=int(meta["issue_number"]),
+              issue_title=meta["issue_title"],
+              oracle=meta.get("oracle", "atlas"),
+              stage="build",
+              status="running",
+              head_sha=meta["cand_head"],
+              builder_model=meta["builder_model"],
+              builder_vendor=meta["builder_vendor"],
+          )
+          PY
+
+  verify-and-open-pr:
+    name: verify-and-open-pr
+    needs: build
+    if: needs.build.outputs.status == 'built' || needs.build.outputs.status == 'quota_queued'
+    runs-on: factory-k8s-clean-runner
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+    outputs:
+      need_proof: ${{ steps.run.outputs.need_proof }}
+      pr_number: ${{ steps.run.outputs.pr_number }}
+      pr_url: ${{ steps.run.outputs.pr_url }}
+      cand_head: ${{ steps.run.outputs.cand_head }}
+      builder_vendor: ${{ steps.run.outputs.builder_vendor }}
+    steps:
+      - name: Checkout target repo
+        uses: actions/checkout@v4
+        with:
+          path: repo
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Checkout centralized factory runner
+        uses: actions/checkout@v4
+        with:
+          repository: technoob-factory/.github
+          path: _factory
+          persist-credentials: false
+
+      - name: Download candidate bundle
+        if: needs.build.outputs.status == 'built'
+        uses: actions/download-artifact@v4
+        with:
+          name: factory-candidate-${{ github.run_id }}
+          path: ${{ runner.temp }}/in
+
+      - name: Setup uv toolchain
+        if: needs.build.outputs.status == 'built' && contains(needs.build.outputs.toolchains, ',uv,')
+        uses: astral-sh/setup-uv@v5
+
+      - name: Setup pnpm toolchain
+        if: needs.build.outputs.status == 'built' && contains(needs.build.outputs.toolchains, ',pnpm,')
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js toolchain
+        if: needs.build.outputs.status == 'built' && (contains(needs.build.outputs.toolchains, ',pnpm,') || contains(needs.build.outputs.toolchains, ',node,'))
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Go toolchain
+        if: needs.build.outputs.status == 'built' && contains(needs.build.outputs.toolchains, ',go,')
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Clean Verify & Open PR
+        id: run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MISSION_INGEST_URL: ${{ secrets.MISSION_INGEST_URL }}
+          MISSION_INGEST_TOKEN: ${{ secrets.MISSION_INGEST_TOKEN }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/in" "$RUNNER_TEMP/proof-in"
+          python3 "$GITHUB_WORKSPACE/_factory/runner/factory_runner.py" verify-and-open-pr \
+            --repo-dir "$GITHUB_WORKSPACE/repo" \
+            --in-dir "$RUNNER_TEMP/in" \
+            --out-dir "$RUNNER_TEMP/proof-in" \
+            --build-status "${{ needs.build.outputs.status }}" \
+            --issue-number "${{ needs.build.outputs.issue_number }}"
+
+      - name: Upload sanitized Blind Proof input
+        if: steps.run.outputs.need_proof == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: factory-proof-in-${{ github.run_id }}
+          path: ${{ runner.temp }}/proof-in/
+          if-no-files-found: error
+          retention-days: 3
+
+  blind-proof:
+    name: blind-proof
+    needs: [build, verify-and-open-pr]
+    if: needs.verify-and-open-pr.outputs.need_proof == 'true'
+    runs-on: factory-k8s-agent-runner
+    timeout-minutes: 30
+    permissions: {}
+    steps:
+      - name: Checkout centralized factory runner (read-only helper only)
+        uses: actions/checkout@v4
+        with:
+          repository: technoob-factory/.github
+          path: _factory
+          persist-credentials: false
+
+      - name: Download sanitized Blind Proof input (no target repo checkout)
+        uses: actions/download-artifact@v4
+        with:
+          name: factory-proof-in-${{ github.run_id }}
+          path: ${{ runner.temp }}/in
+
+      - name: Run zero-edit Cross-Vendor Blind Proof
+        env:
+          AGENT_LOCK_TIMEOUT_SEC: "1800"
+        run: |
+          /usr/local/bin/with-agent-auth-lock.sh python3 "$GITHUB_WORKSPACE/_factory/runner/factory_runner.py" blind-proof \
+            --in-dir "$RUNNER_TEMP/in" \
+            --out-dir "$RUNNER_TEMP/raw"
+
+      - name: Upload raw verdict
+        uses: actions/upload-artifact@v4
+        with:
+          name: factory-proof-raw-${{ github.run_id }}
+          path: ${{ runner.temp }}/raw/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish-and-merge:
+    name: publish-and-merge
+    needs: [build, verify-and-open-pr, blind-proof]
+    if: needs.verify-and-open-pr.outputs.need_proof == 'true' && needs.blind-proof.result == 'success'
+    runs-on: factory-k8s-clean-runner
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      checks: read
+      actions: write
+    steps:
+      - name: Checkout centralized factory runner
+        uses: actions/checkout@v4
+        with:
+          repository: technoob-factory/.github
+          path: _factory
+          persist-credentials: false
+
+      - name: Download proof metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: factory-proof-in-${{ github.run_id }}
+          path: ${{ runner.temp }}/in
+
+      - name: Download raw proof verdict
+        uses: actions/download-artifact@v4
+        with:
+          name: factory-proof-raw-${{ github.run_id }}
+          path: ${{ runner.temp }}/raw
+
+      - name: Publish Verdict & Auto-Merge PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MISSION_INGEST_URL: ${{ secrets.MISSION_INGEST_URL }}
+          MISSION_INGEST_TOKEN: ${{ secrets.MISSION_INGEST_TOKEN }}
+        run: |
+          python3 "$GITHUB_WORKSPACE/_factory/runner/factory_runner.py" publish-and-merge \
+            --in-dir "$RUNNER_TEMP/in" \
+            --raw-dir "$RUNNER_TEMP/raw"
