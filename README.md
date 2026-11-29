@@ -1,13 +1,16 @@
 # technoob-factory/.github
 
-Centralized GitHub Agentic Workflow (`factory.yml`) and zero-boilerplate Python 3.12 stdlib runner (`runner/factory_runner.py`) for all `technoob-factory` repositories.
+Centralized `gh-aw`-style GitHub Agentic Workflow (`factory.yml`) and zero-`.sh` Python 3.12 stdlib runner (`runner/factory_runner.py`) for all `technoob-factory` repositories on K8s ARC OAuth runners.
 
-Caller repositories only need:
-- `.github/workflows/factory.md` — concise Markdown prompt + frontmatter config (`oracle`, `role`, `test_dir`, `red_cmd`, `toolchains`, `protected_paths`)
-- `.github/workflows/factory.yml` — ~30-line trigger wrapper calling `technoob-factory/.github/.github/workflows/factory.yml@main`
+Caller repositories only maintain Markdown workflows + a thin trigger wrapper:
+- `.github/workflows/plan.md` — `/plan` read-only Issue planner
+- `.github/workflows/factory.md` — Issue-to-PR build config + instructions (`oracle`, `role`, `red_cmd`, `max_proof_repairs`, `draft`, `toolchains`, `protected_paths`)
+- `.github/workflows/fix.md` — `/fix` PR iterative fixer
+- `.github/workflows/factory.yml` — ~45-line trigger wrapper calling `technoob-factory/.github/.github/workflows/factory.yml@main`
 
-The runner automatically handles:
-1. **Issue-to-PR Build & Capture** on `factory-k8s-agent-runner` with multi-vendor quota waterfall (`codex` -> `claude` -> `agy-opus` -> `agy-argon`), plus automatic `factory:queued` deferral and hourly schedule drain when all quotas are temporarily exhausted.
-2. **Clean Verification & PR Opening** on `factory-k8s-clean-runner` (zero OAuth credentials; verifies RED -> GREEN and protected paths).
-3. **Cross-Vendor Blind Proof** with builder vendor credentials scrubbed and sanitized diff/test context only.
-4. **Auto-Merge** on `factory-k8s-clean-runner` once Blind Proof is `PASS`, CI `verify` is `SUCCESS`, and `closingIssuesReferences >= 1`, followed by Mission Board ingest (`stage=merge, status=merged`).
+## Execution Flow (`activate -> agent -> verify-and-open-pr -> blind-proof -> safe-outputs`)
+1. **`activate` (`factory-k8s-clean-runner`)**: Resolves `issues`, `/plan`, `/build`, `/fix`, or `pull_request` merge sync; reacts with `👀`; sanitizes untrusted text.
+2. **`agent` (`factory-k8s-agent-runner`)**: Runs active CLI routes (`agy-hydrogen`, `agy-sonnet`, `codex-med`, `claude-sonnet`, escalating to Flagships `codex-high`, `claude-opus`, `agy-opus`, `gemini-4-neon-high`, `gemini-4-carbon-high`), redacts secrets (`if: always()`), and emits `aw.patch`, `prompt.txt`, `agent_output.json`.
+3. **`verify-and-open-pr` (`factory-k8s-clean-runner`)**: Clean RED -> GREEN verification; opens PR as Draft (`[Draft]` + `draft` label on Free private repos).
+4. **`blind-proof` (`factory-k8s-agent-runner`)**: Zero-checkout Flagship review (Cross-Vendor first, Same-Vendor Tier Fallback only if all cross-vendor quotas are exhausted).
+5. **`safe-outputs` (`factory-k8s-clean-runner`)**: Posts verdict/plan, triggers bounded repair loop (up to `max_proof_repairs`), promotes verified PRs to Ready (`🎉`), and **always stops at an open PR waiting for human merge** (zero auto-merge). When a human merges the PR, `sync-merge` closes the linked Issue and updates Mission Board.
