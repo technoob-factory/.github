@@ -1067,9 +1067,30 @@ def cmd_publish_and_merge(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_assert_agent_runner() -> int:
+    for p in ("/var/run/secrets/kubernetes.io/serviceaccount/token", "/var/run/docker.sock", "/run/containerd/containerd.sock"):
+        if os.path.exists(p):
+            raise SystemExit(f"RB1 violation: {p} is mounted in agent runner")
+    for cfg in ("/etc/claude-code/managed-settings.json", "/etc/codex/config.toml", "/etc/gemini-cli/settings.json"):
+        if not os.path.isfile(cfg) or os.access(cfg, os.W_OK):
+            raise SystemExit(f"RB1 violation: managed config {cfg} missing or writable")
+    for bin_name in ("python3", "git", "gh", "bwrap"):
+        if not shutil.which(bin_name):
+            raise SystemExit(f"RB1 violation: required binary {bin_name} missing")
+    bwrap_res = subprocess.run(["bwrap", "--ro-bind", "/", "/", "--", "true"], capture_output=True, text=True)
+    if bwrap_res.returncode != 0:
+        raise SystemExit(f"RB1 violation: bwrap sandbox unavailable: {bwrap_res.stderr}")
+    lan_res = subprocess.run(["curl", "--connect-timeout", "2", "-ks", "https://192.168.2.22:6443/version"], capture_output=True, text=True)
+    if lan_res.returncode == 0:
+        raise SystemExit("RB1 violation: RFC1918 K8s API reachable from agent runner")
+    print("RB1 auth & egress isolation: OK")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("assert-agent-runner")
 
     p_build = sub.add_parser("build")
     p_build.add_argument("--repo-dir", required=True)
@@ -1092,6 +1113,8 @@ def main() -> int:
     p_pub.add_argument("--raw-dir", required=True)
 
     args = parser.parse_args()
+    if args.cmd == "assert-agent-runner":
+        return cmd_assert_agent_runner()
     if args.cmd == "build":
         return cmd_build(args)
     if args.cmd == "verify-and-open-pr":
