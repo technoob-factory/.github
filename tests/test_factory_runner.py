@@ -263,15 +263,34 @@ class FactoryRunnerTest(unittest.TestCase):
                 raise RuntimeError("pull_request_draft is not supported on private repositories under Free plan")
             if args[:2] == ("pr", "list"):
                 return json.dumps([{"number": 12, "url": "https://github.com/o/r/pull/12"}])
+            if args[:2] == ("pr", "ready"):
+                raise RuntimeError("API call failed: GraphQL: Resource not accessible by integration (markPullRequestReadyForReview)")
             return ""
 
         with mock.patch.object(fr, "gh", side_effect=fake_gh):
-            pr_num, pr_url, native_draft = fr.ensure_pr_wip("o/r", None, "factory/issue-7", "feat: test", "body")
+            # Default want_draft=False uses [WIP] without --draft
+            pr_num, _, native_draft = fr.ensure_pr_wip("o/r", None, "factory/issue-7", "feat: test", "body", want_draft=False)
             self.assertEqual(pr_num, 12)
             self.assertFalse(native_draft)
-            self.assertIn("--title", calls[1])
-            idx = calls[1].index("--title")
-            self.assertEqual(calls[1][idx + 1], "[Draft] feat: test")
+            self.assertNotIn("--draft", calls[0])
+            idx0 = calls[0].index("--title")
+            self.assertEqual(calls[0][idx0 + 1], "[WIP] feat: test")
+
+            # Explicit want_draft=True tries --draft then falls back to [Draft]
+            calls.clear()
+            pr_num2, _, native_draft2 = fr.ensure_pr_wip("o/r", None, "factory/issue-7", "feat: test", "body", want_draft=True)
+            self.assertEqual(pr_num2, 12)
+            self.assertFalse(native_draft2)
+            self.assertIn("--draft", calls[0])
+            idx1 = calls[1].index("--title")
+            self.assertEqual(calls[1][idx1 + 1], "[Draft] feat: test")
+
+            # _promote_pr_ready does not crash if GraphQL markPullRequestReadyForReview returns integration error
+            calls.clear()
+            fr._promote_pr_ready("o/r", 12, "[WIP] feat: test", True)
+            edit_calls = [c for c in calls if c[:2] == ("pr", "edit")]
+            self.assertTrue(any("--title" in c and "feat: test" in c for c in edit_calls))
+            self.assertTrue(any("--remove-label" in c and "draft" in c for c in edit_calls))
 
 
 if __name__ == "__main__":

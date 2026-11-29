@@ -357,7 +357,7 @@ jobs:
     runs-on: factory-k8s-clean-runner
     timeout-minutes: 25
     permissions:
-      contents: read
+      contents: write
       pull-requests: write
       issues: write
       checks: read

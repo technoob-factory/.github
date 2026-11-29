@@ -1363,7 +1363,7 @@ def assert_clean_runner() -> None:
 
 
 def _strip_draft_prefix(title: str) -> str:
-    return re.sub(r"^\[Draft\]\s*", "", title).strip()
+    return re.sub(r"^\[(?:Draft|WIP)\]\s*", "", title).strip()
 
 
 def _ensure_draft_label(gh_repo: str) -> None:
@@ -1373,22 +1373,31 @@ def _ensure_draft_label(gh_repo: str) -> None:
         pass
 
 
-def ensure_pr_wip(gh_repo: str, existing_pr: dict[str, object] | None, branch: str, clean_title: str, body: str) -> tuple[int, str, bool]:
-    """Open or update PR in Draft / [Draft] state safely on both Team and Free private repos."""
-    draft_title = f"[Draft] {_strip_draft_prefix(clean_title)}"
+def ensure_pr_wip(
+    gh_repo: str,
+    existing_pr: dict[str, object] | None,
+    branch: str,
+    clean_title: str,
+    body: str,
+    *,
+    want_draft: bool = False,
+) -> tuple[int, str, bool]:
+    """Open or update PR in WIP/Draft state safely without hitting GITHUB_TOKEN GraphQL limits on ready promotion."""
+    base_title = _strip_draft_prefix(clean_title)
+    wip_title = f"[Draft] {base_title}" if want_draft else f"[WIP] {base_title}"
     if existing_pr:
         pr_num = int(existing_pr["number"])
         is_draft = bool(existing_pr.get("isDraft"))
         native_draft = is_draft
-        if not is_draft:
+        if want_draft and not is_draft:
             try:
                 gh("pr", "ready", str(pr_num), "-R", gh_repo, "--undo")
                 native_draft = True
             except RuntimeError:
                 native_draft = False
-        target_title = _strip_draft_prefix(clean_title) if native_draft else draft_title
+        target_title = base_title if (want_draft and native_draft) else wip_title
         gh("pr", "edit", str(pr_num), "-R", gh_repo, "--title", target_title, "--body-file", "-", input_text=body)
-        if not native_draft:
+        if not (want_draft and native_draft):
             _ensure_draft_label(gh_repo)
             try:
                 gh("pr", "edit", str(pr_num), "-R", gh_repo, "--add-label", "draft")
@@ -1397,20 +1406,25 @@ def ensure_pr_wip(gh_repo: str, existing_pr: dict[str, object] | None, branch: s
         pr_url = gh("pr", "view", str(pr_num), "-R", gh_repo, "--json", "url", "-q", ".url").strip()
         return pr_num, pr_url, native_draft
 
-    native_draft = True
-    try:
-        gh("pr", "create", "-R", gh_repo, "--base", "main", "--head", branch, "--draft", "--title", _strip_draft_prefix(clean_title), "--body-file", "-", input_text=body)
-    except RuntimeError as exc:
-        msg = str(exc).lower()
-        if any(tok in msg for tok in ("draft", "not supported", "422", "unprocessable", "upgrade", "plan")):
-            native_draft = False
-            gh("pr", "create", "-R", gh_repo, "--base", "main", "--head", branch, "--title", draft_title, "--body-file", "-", input_text=body)
-        else:
-            raise
+    if want_draft:
+        native_draft = True
+        try:
+            gh("pr", "create", "-R", gh_repo, "--base", "main", "--head", branch, "--draft", "--title", base_title, "--body-file", "-", input_text=body)
+        except RuntimeError as exc:
+            msg = str(exc).lower()
+            if any(tok in msg for tok in ("draft", "not supported", "422", "unprocessable", "upgrade", "plan")):
+                native_draft = False
+                gh("pr", "create", "-R", gh_repo, "--base", "main", "--head", branch, "--title", wip_title, "--body-file", "-", input_text=body)
+            else:
+                raise
+    else:
+        native_draft = False
+        gh("pr", "create", "-R", gh_repo, "--base", "main", "--head", branch, "--title", wip_title, "--body-file", "-", input_text=body)
+
     created = json.loads(gh("pr", "list", "-R", gh_repo, "--head", branch, "--state", "open", "--json", "number,url"))
     pr_num = int(created[0]["number"])
     pr_url = str(created[0]["url"])
-    if not native_draft:
+    if not (want_draft and native_draft):
         _ensure_draft_label(gh_repo)
         try:
             gh("pr", "edit", str(pr_num), "-R", gh_repo, "--add-label", "draft")
@@ -1610,7 +1624,9 @@ def cmd_verify_and_open_pr(args: argparse.Namespace) -> int:
     clean_title = f"feat({meta.get('slice_specs') or 'mission'}): factory mission for #{issue_num or meta.get('pr_number', 0)}"
     existing_list = json.loads(gh("pr", "list", "-R", gh_repo, "--head", branch, "--state", "open", "--json", "number,url,isDraft,title"))
     existing_pr = existing_list[0] if existing_list else None
-    pr_num, pr_url, native_draft = ensure_pr_wip(gh_repo, existing_pr, branch, clean_title, body)
+    pr_num, pr_url, native_draft = ensure_pr_wip(
+        gh_repo, existing_pr, branch, clean_title, body, want_draft=bool(meta.get("want_draft", False))
+    )
 
     try:
         gh("workflow", "run", "ci.yml", "-R", gh_repo, "--ref", branch)
@@ -1775,7 +1791,10 @@ def parse_verdict(text: str) -> dict[str, object]:
 
 def _promote_pr_ready(gh_repo: str, pr_num: int, pr_title: str, is_draft: bool) -> None:
     if is_draft:
-        gh("pr", "ready", str(pr_num), "-R", gh_repo)
+        try:
+            gh("pr", "ready", str(pr_num), "-R", gh_repo)
+        except RuntimeError as exc:
+            print(f"::notice::gh pr ready skipped (GITHUB_TOKEN GraphQL integration limit): {exc}")
     clean_title = _strip_draft_prefix(pr_title)
     if clean_title != pr_title.strip():
         gh("pr", "edit", str(pr_num), "-R", gh_repo, "--title", clean_title)
