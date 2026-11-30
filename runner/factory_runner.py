@@ -1480,6 +1480,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
             active_route = route
             restore_guarded(wt, head_sha if mode == "fix" else test_commit, guarded)
             subprocess.run(["/bin/bash", "-euo", "pipefail", "-c", "make install && make contract"], cwd=str(wt), check=False, capture_output=True, text=True)
+            restore_guarded(wt, head_sha if mode == "fix" else test_commit, protected_paths)
             v_res = subprocess.run(["/bin/bash", "-euo", "pipefail", "-c", "make verify"], cwd=str(wt), capture_output=True, text=True)
             (logs_dir / f"verify-{attempt + 1}.log").write_text(v_res.stdout + "\n" + v_res.stderr, encoding="utf-8")
             if v_res.returncode == 0:
