@@ -1225,6 +1225,20 @@ def _execute_readonly_plan(
     return route, redact_secrets(answer).strip(), prompt, plan_cfg
 
 
+GH_COMMENT_MAX_CHARS = 60_000
+
+
+def _truncate_github_comment(text: str, max_chars: int = GH_COMMENT_MAX_CHARS) -> str:
+    if len(text) <= max_chars:
+        return text
+    suffix = (
+        f"\n\n...\n\n> _[Truncated from {len(text):,} characters to fit GitHub's "
+        f"65,536-character comment limit. Full output is preserved in workflow artifacts / PR diff.]_\n"
+    )
+    keep = max(0, max_chars - len(suffix))
+    return text[:keep].rstrip() + suffix
+
+
 def _post_plan_comment(
     gh_repo: str,
     issue_num: int,
@@ -1242,7 +1256,7 @@ def _post_plan_comment(
         f"_Planner: `{model}` (`{vendor}`) — {mode_label}_\n\n"
         f"{redact_secrets(plan_md).strip()}\n"
     )
-    gh("issue", "comment", str(issue_num), "-R", gh_repo, "--body-file", "-", input_text=comment_body)
+    gh("issue", "comment", str(issue_num), "-R", gh_repo, "--body-file", "-", input_text=_truncate_github_comment(comment_body))
 
 
 def _run_plan_agent(repo_dir: Path, out_dir: Path, aw_dir: Path, logs_dir: Path, mission: dict[str, object]) -> int:
@@ -2227,7 +2241,7 @@ def cmd_safe_outputs(args: argparse.Namespace) -> int:
         for c in (pr_info.get("comments") or [])
     )
     if not already_commented:
-        gh("pr", "comment", str(pr_num), "-R", gh_repo, "--body-file", "-", input_text="\n".join(comment_lines) + "\n")
+        gh("pr", "comment", str(pr_num), "-R", gh_repo, "--body-file", "-", input_text=_truncate_github_comment("\n".join(comment_lines) + "\n"))
 
     if issue_num:
         post_ingest(

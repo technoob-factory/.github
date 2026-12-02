@@ -589,5 +589,24 @@ class FactoryRunnerTest(unittest.TestCase):
             self.assertEqual(exhausted2, {"route-a", "route-b"})
 
 
+    def test_post_plan_comment_truncates_bodies_over_github_65k_limit(self) -> None:
+        calls: list[tuple[tuple[str, ...], str | None]] = []
+
+        def fake_gh(*args: str, input_text: str | None = None) -> str:
+            calls.append((args, input_text))
+            return ""
+
+        oversized_plan = "# Architecture Plan\n\n" + ("A" * 75_000)
+        with mock.patch.object(fr, "gh", side_effect=fake_gh):
+            fr._post_plan_comment("technoob-factory/badminton-document", 2, oversized_plan, "gpt-6.1-sol", "openai", "Auto-Plan", hide_older=False)
+
+        self.assertEqual(len(calls), 1)
+        posted = calls[0][1] or ""
+        self.assertLessEqual(len(posted), 65_536)
+        self.assertLessEqual(len(posted), fr.GH_COMMENT_MAX_CHARS)
+        self.assertTrue(posted.startswith("<!-- factory-plan-comment -->"))
+        self.assertIn("65,536-character comment limit", posted)
+
+
 if __name__ == "__main__":
     unittest.main()
