@@ -550,5 +550,44 @@ class FactoryRunnerTest(unittest.TestCase):
                 self.assertNotIn('"issue_body"', pr_creates[0])
 
 
+    def test_waterfall_accepts_valid_zero_rc_prose_mentioning_rate_limits_and_429(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wt = root / "wt"
+            wt.mkdir()
+            logs = root / "logs"
+            logs.mkdir()
+            routes = [
+                {"id": "route-a", "cli": "claude", "model": "m1", "tier": "flagship"},
+                {"id": "route-b", "cli": "codex", "model": "m2", "tier": "flagship"},
+            ]
+
+            exhausted1: set[str] = set()
+            prose_out = (
+                "## ADR: Public Guest Portal\n"
+                "- Add Rate Limiting and rate-limit middleware returning HTTP 429 Too Many Requests.\n"
+                "- Target: src/bookings.ts:429\n"
+            )
+            with mock.patch.object(fr, "invoke_route", return_value=(0, prose_out)):
+                chosen, out = fr.run_with_waterfall(routes, exhausted1, "p", wt, None, logs, "plan")
+            self.assertEqual(chosen, routes[0])
+            self.assertEqual(out, prose_out)
+            self.assertEqual(exhausted1, set())
+
+            exhausted2: set[str] = set()
+            calls = iter([
+                (0, "You've hit your limit · resets 8pm (UTC)"),
+                (1, "Error 429: rate limit exceeded"),
+            ])
+            with (
+                mock.patch.object(fr, "invoke_route", side_effect=lambda *a, **kw: next(calls)),
+                mock.patch.object(fr, "reset_wt"),
+            ):
+                chosen2, out2 = fr.run_with_waterfall(routes, exhausted2, "p", wt, None, logs, "plan")
+            self.assertIsNone(chosen2)
+            self.assertEqual(out2, "ALL_ROUTES_EXHAUSTED")
+            self.assertEqual(exhausted2, {"route-a", "route-b"})
+
+
 if __name__ == "__main__":
     unittest.main()

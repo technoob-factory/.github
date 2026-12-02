@@ -31,6 +31,11 @@ QUOTA_RE = re.compile(
     r"(?i)(usage limit|weekly limit|rate[ -]?limit|too many requests|\b429\b|"
     r"try again at|resets\s+\d|sign-in can end|hit your .*limit|quota exhausted)"
 )
+STRICT_ZERO_RC_QUOTA_RE = re.compile(
+    r"(?i)(usage limit|weekly limit|hit your [^\n]{0,40}limit|quota exhausted|"
+    r"try again at \d|resets\s+\d+\s*(?:am|pm|:)|sign-in can end|"
+    r"authentication (?:failed|error|required)|not logged in|invalid api key)"
+)
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 FILE_LINE_RE = re.compile(r"^[^\s:][^:]*:\d+(?:[-:]\d+)?$")
 SCENARIO_SPECS_RE = re.compile(r"(?:SVC|SCR)-\d{3}")
@@ -720,6 +725,15 @@ def check_scenarios(specs: list[tuple[str, Path]], test_root: Path) -> list[str]
     return missing
 
 
+def is_quota_failure(rc: int, out: str) -> bool:
+    stripped = out.strip()
+    if rc != 0:
+        return bool(QUOTA_RE.search(stripped))
+    if len(stripped) >= 600:
+        return False
+    return bool(STRICT_ZERO_RC_QUOTA_RE.search(stripped))
+
+
 def run_with_waterfall(
     routes: list[dict[str, str]],
     exhausted: set[str],
@@ -738,9 +752,10 @@ def run_with_waterfall(
         log_file = log_dir / f"{tag}-{rid}.log"
         print(f"factory: invoking {rid} ({route['model']} [{route['tier']}]) for {tag}...", flush=True)
         rc, out = invoke_route(route, prompt_text, wt, readonly=readonly, log_file=log_file, allow_repo_read=allow_repo_read)
-        if rc == 0 and not QUOTA_RE.search(out):
+        quota_hit = is_quota_failure(rc, out)
+        if rc == 0 and not quota_hit:
             return route, out
-        if QUOTA_RE.search(out):
+        if quota_hit:
             print(f"factory: {rid} hit quota/auth limit ({tag}); falling back to next route", flush=True)
             exhausted.add(rid)
             if checkpoint_ref:
