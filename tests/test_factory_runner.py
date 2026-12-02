@@ -608,5 +608,54 @@ class FactoryRunnerTest(unittest.TestCase):
         self.assertIn("65,536-character comment limit", posted)
 
 
+    def test_blind_proof_preserves_answer_format_on_truncation_and_markdown_fail_fallback(self) -> None:
+        md_reply = (
+            "**FAIL** — blocking spec contradictions.\n\n"
+            "1. **P1 — Balance checkout contradicts init.**\n"
+            "   `docs/specs/be/SVC-004.md` still requires `OPEN`.\n\n"
+            "2. **P1 — Reporting invariant broken.**\n"
+            "   `docs/specs/be/SVC-005.md` conflicts.\n"
+            "\nOpenAI Codex v0.167.0\n--------\nuser\nechoed prompt..."
+        )
+        parsed = fr.parse_verdict(md_reply)
+        self.assertEqual(parsed["verdict"], "FAIL")
+        self.assertTrue(str(parsed["summary"]).startswith("**FAIL**"))
+        self.assertNotIn("OpenAI Codex v0.167.0", json.dumps(parsed))
+        self.assertEqual(len(parsed["findings"]), 2)
+        self.assertEqual(parsed["findings"][0]["file_line"], "docs/specs/be/SVC-004.md:1")
+
+        # Never grant PASS without valid JSON
+        self.assertEqual(fr.parse_verdict("**PASS** — looks good")["verdict"], "FAIL")
+        self.assertEqual(fr.parse_verdict("PARTIAL: missing logs")["verdict"], "PARTIAL")
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            fr.git(repo, "init", "-q")
+            fr.git(repo, "config", "user.email", "t@example.com")
+            fr.git(repo, "config", "user.name", "t")
+            (repo / "README.md").write_text("hi\n", encoding="utf-8")
+            fr.git(repo, "add", ".")
+            fr.git(repo, "commit", "-q", "-m", "init")
+            base_sha = fr.git(repo, "rev-parse", "HEAD").stdout.strip()
+            cap_dir = Path(td) / "cap"
+            cap_dir.mkdir()
+            prompt = fr.build_blind_proof_prompt(
+                repo_dir=repo,
+                meta={"issue_title": "Big ADR", "slice_specs": ""},
+                issue_num=2,
+                issue_body="X" * 500_000,
+                base_sha=base_sha,
+                test_commit=base_sha,
+                cand_head=base_sha,
+                test_dir="tests",
+                protected_paths=[],
+                verify_log="ok",
+                capture_dir=cap_dir,
+            )
+            self.assertLessEqual(len(prompt), fr.PROMPT_CHAR_LIMIT)
+            self.assertTrue(prompt.rstrip().endswith('{"verdict": "PASS|FAIL|PARTIAL", "summary": "<= 600 chars", "findings": [{"severity": "critical|major|minor|info", "file_line": "path:line", "message": "..."}]}'))
+
+
 if __name__ == "__main__":
     unittest.main()

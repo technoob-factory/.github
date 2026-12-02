@@ -40,7 +40,7 @@ SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 FILE_LINE_RE = re.compile(r"^[^\s:][^:]*:\d+(?:[-:]\d+)?$")
 SCENARIO_SPECS_RE = re.compile(r"(?:SVC|SCR)-\d{3}")
 VERDICTS = {"PASS", "FAIL", "PARTIAL"}
-PROMPT_CHAR_LIMIT = 350_000
+PROMPT_CHAR_LIMIT = 450_000
 ALLOWED_ACTORS = {"wasawaz", "wasawatp"}
 EVIDENCE_KIND_MAP = {"screenshot": "screenshot", "http_trace": "http_trace", "apk": "apk"}
 
@@ -631,8 +631,9 @@ def invoke_route(
             "-C", str(work_dir), "-s", mode_flag, "-m", route["model"], "-c", f'model_reasoning_effort="{effort}"', "-",
         ]
         res = subprocess.run(cmd, cwd=str(work_dir), env=env, input=prompt_text, capture_output=True, text=True)
-        out = redact_secrets(res.stdout + "\n" + res.stderr)
-        log_file.write_text(out, encoding="utf-8")
+        full_log = redact_secrets(res.stdout + "\n" + res.stderr)
+        log_file.write_text(full_log, encoding="utf-8")
+        out = redact_secrets(res.stdout) if (res.returncode == 0 and res.stdout.strip()) else full_log
         return res.returncode, out
 
     if cli == "claude":
@@ -646,8 +647,9 @@ def invoke_route(
             "claude", "-p", "--model", route["model"], "--dangerously-skip-permissions", "--tools", tools_arg,
         ]
         res = subprocess.run(cmd, cwd=str(work_dir), env=env, input=prompt_text, capture_output=True, text=True)
-        out = redact_secrets(res.stdout + "\n" + res.stderr)
-        log_file.write_text(out, encoding="utf-8")
+        full_log = redact_secrets(res.stdout + "\n" + res.stderr)
+        log_file.write_text(full_log, encoding="utf-8")
+        out = redact_secrets(res.stdout) if (res.returncode == 0 and res.stdout.strip()) else full_log
         return res.returncode, out
 
     # agy CLI
@@ -1720,9 +1722,16 @@ def build_blind_proof_prompt(
                     preview += f"\n... ({len(tracked) - 250} more tracked files)"
                 sections.append(f"## Repository Tracked Files\n```\n{preview}\n```")
 
+            spec_budget = 60_000
             for sid in re.findall(r"(?:SVC|SCR)-\d{3}", str(meta.get("slice_specs", ""))):
                 for sp in sorted((wt_cand / "docs" / "specs").glob(f"*/{sid}-*.md")):
-                    sections.append(f"## Spec {sid} ({sp.relative_to(wt_cand)})\n\n{sp.read_text(encoding='utf-8')}")
+                    if spec_budget <= 0:
+                        break
+                    spec_text = sp.read_text(encoding="utf-8")
+                    if len(spec_text) > spec_budget:
+                        spec_text = spec_text[:spec_budget] + "\n\n...[truncated; see Implementation diff]..."
+                    spec_budget -= len(spec_text)
+                    sections.append(f"## Spec {sid} ({sp.relative_to(wt_cand)})\n\n{spec_text}")
             if test_commit != base_sha:
                 for rel in git(repo_dir, "diff", "--name-only", base_sha, test_commit, "--", test_dir).stdout.split():
                     sections.append(f"## Frozen test `{rel}`\n\n```\n{git(repo_dir, 'show', f'{test_commit}:{rel}').stdout}```")
@@ -1773,15 +1782,16 @@ def build_blind_proof_prompt(
             tail = redact_secrets(log_path.read_text(encoding="utf-8", errors="replace")[-2500:])
             sections.append(f"## Capture Log `{log_path.name}` (tail)\n\n```\n{tail}\n```")
 
-    sections.append(
+    answer_format = (
         "## Answer format\nReply with ONE JSON object and nothing else:\n"
         '{"verdict": "PASS|FAIL|PARTIAL", "summary": "<= 600 chars", '
         '"findings": [{"severity": "critical|major|minor|info", "file_line": "path:line", "message": "..."}]}'
     )
-    prompt = "\n\n".join(sections)
-    if len(prompt) > PROMPT_CHAR_LIMIT:
-        prompt = prompt[:PROMPT_CHAR_LIMIT] + "\n\n[truncated: reply PARTIAL if insufficient]"
-    return prompt
+    body_prompt = "\n\n".join(sections)
+    budget = PROMPT_CHAR_LIMIT - len(answer_format) - 120
+    if len(body_prompt) > budget:
+        body_prompt = body_prompt[:budget] + "\n\n[truncated: reply PARTIAL if insufficient]"
+    return f"{body_prompt}\n\n{answer_format}"
 
 
 def cmd_verify_and_open_pr(args: argparse.Namespace) -> int:
@@ -2036,14 +2046,36 @@ def parse_verdict(text: str) -> dict[str, object]:
             break
         try:
             obj, end = decoder.raw_decode(text, pos)
-            if isinstance(obj, dict) and "verdict" in obj:
+            if isinstance(obj, dict) and str(obj.get("verdict", "")).upper() in VERDICTS:
                 data = obj
                 break
             idx = end
         except json.JSONDecodeError:
             idx = pos + 1
     if data is None:
-        raise ValueError("no JSON verdict object found in proof output")
+        prose = text.split("\nOpenAI Codex v", 1)[0].strip()
+        if not prose:
+            raise ValueError("no JSON verdict object found in proof output")
+        # Fail closed: never grant PASS on unstructured prose missing JSON.
+        verdict = "PARTIAL" if re.match(r"^\s*(?:\*\*|#+\s*)?PARTIAL\b", prose, re.I) else "FAIL"
+        blocks = [b.strip() for b in re.split(r"\n(?=(?:\d+\.\s+|-\s+\*\*))", prose) if b.strip()]
+        summary = (blocks[0] if blocks else prose)[:600]
+        findings: list[dict[str, str]] = []
+        for item in blocks[1:]:
+            fl = "-:0"
+            m_path = re.search(r"`([^\s`]+?(?::\d+(?:[-:]\d+)?)?)`", item)
+            if m_path:
+                cand_fl = m_path.group(1) if ":" in m_path.group(1) else f"{m_path.group(1)}:1"
+                if FILE_LINE_RE.match(cand_fl):
+                    fl = cand_fl[:300]
+            findings.append({
+                "severity": "major",
+                "file_line": fl,
+                "message": re.sub(r"\s+", " ", item)[:2000],
+            })
+        if not findings:
+            findings.append({"severity": "major", "file_line": "-:0", "message": prose[:2000]})
+        return {"verdict": verdict, "summary": summary, "findings": findings[:200]}
     verdict = str(data.get("verdict", "")).upper()
     if verdict not in VERDICTS:
         raise ValueError(f"invalid verdict {verdict!r}")
