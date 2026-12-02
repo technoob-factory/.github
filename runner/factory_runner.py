@@ -1453,6 +1453,11 @@ def cmd_agent(args: argparse.Namespace) -> int:
                 f"\n# Your role: {'FIXER' if mode == 'fix' else 'IMPLEMENTER'} (attempt {attempt + 1})",
                 "Implement the requested changes cleanly and ensure `make verify` passes without modifying guarded paths.",
             ]
+            if f"{test_dir}/" not in guarded:
+                impl_prompt_parts.append(
+                    f"\nNOTE: No pre-frozen Coordinator spec ran for this issue (`{test_dir}/` is NOT guarded). "
+                    f"You MUST add or update unit/regression tests inside `{test_dir}/` so `make verify` proves the change."
+                )
             if mode == "fix":
                 if mission.get("comment_text"):
                     impl_prompt_parts.append(f"\n## `/fix` Instruction from Human\n\n{mission['comment_text']}")
